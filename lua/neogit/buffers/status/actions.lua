@@ -280,14 +280,161 @@ M.v_discard = function(self)
   end)
 end
 
+local function find_status_item(items, name)
+  for index, item in ipairs(items) do
+    if item.name == name then
+      return index
+    end
+  end
+end
+
+local function by_item_name(a, b)
+  return a.name < b.name
+end
+
+local stage_modes = { ["?"] = "N", M = "M", D = "D" }
+local tracked_stage_modes = { M = "M", D = "D" }
+local unstage_targets = {
+  N = { "untracked", "?" },
+  M = { "unstaged", "M" },
+  D = { "unstaged", "D" },
+}
+
+--- 只改内存状态，不重绘；批量操作最后统一 optimistic_redraw。
+local function optimistic_move(item, source, target, mode)
+  if not item or not mode then
+    return false
+  end
+
+  local state = git.repo.state
+  local changed = false
+
+  local index = find_status_item(state[source].items, item.name)
+  if index then
+    table.remove(state[source].items, index)
+    changed = true
+  end
+
+  if not find_status_item(state[target].items, item.name) then
+    item.mode = mode
+    table.insert(state[target].items, item)
+    changed = true
+  end
+
+  return changed
+end
+
+--- 排序被移动到的 section、重绘一次，并让下一次 refresh 按行保持光标。
+local function optimistic_redraw(self, targets)
+  if not self.buffer then
+    return
+  end
+
+  local state = git.repo.state
+  for target in pairs(targets) do
+    table.sort(state[target].items, by_item_name)
+  end
+
+  -- 可视模式下先退出，否则 redraw 期间的光标行号不稳定。
+  if vim.fn.mode():match("^[vV]") then
+    pcall(vim.cmd, "normal! <Esc>")
+  end
+
+  self:redraw()
+  self._preserve_cursor_line = true
+end
+
+local function optimistic_stage(self, item, source)
+  if optimistic_move(item, source, "staged", item and stage_modes[item.mode]) then
+    optimistic_redraw(self, { staged = true })
+  end
+end
+
+local function optimistic_unstage(self, item)
+  local target = item and unstage_targets[item.mode]
+  if optimistic_move(item, "staged", target and target[1], target and target[2]) then
+    optimistic_redraw(self, { [target[1]] = true })
+  end
+end
+
+-- 用已加载的 status 判断冲突，避免在乐观更新前再等一次 git 调用。
+local function any_unmerged_in_state()
+  for _, item in ipairs(git.repo.state.unstaged.items) do
+    if git.status.is_unmerged(item.mode) then
+      return true
+    end
+  end
+  return false
+end
+
+local function optimistic_stage_items(self, unstaged_items, untracked_items, modes)
+  modes = modes or stage_modes
+  local changed = false
+
+  for _, item in ipairs(unstaged_items) do
+    changed = optimistic_move(item, "unstaged", "staged", modes[item.mode]) or changed
+  end
+  for _, item in ipairs(untracked_items) do
+    changed = optimistic_move(item, "untracked", "staged", modes[item.mode]) or changed
+  end
+
+  if changed then
+    optimistic_redraw(self, { staged = true })
+  end
+end
+
+local function snapshot_items(section)
+  return vim.list_slice(git.repo.state[section].items)
+end
+
+local function optimistic_stage_all(self)
+  optimistic_stage_items(self, snapshot_items("unstaged"), snapshot_items("untracked"))
+end
+
+local function optimistic_unstage_items(self, items)
+  local targets = {}
+  local changed = false
+
+  for _, item in ipairs(items) do
+    local target = unstage_targets[item.mode]
+    if target then
+      changed = optimistic_move(item, "staged", target[1], target[2]) or changed
+      targets[target[1]] = true
+    end
+  end
+
+  if changed then
+    optimistic_redraw(self, targets)
+  end
+end
+
+local function optimistic_unstage_all(self)
+  optimistic_unstage_items(self, snapshot_items("staged"))
+end
+
+--- 文件级 stage/unstage 的公共命令 + 刷新。
+local function stage_path(self, item, source, path)
+  optimistic_stage(self, item, source)
+  git.cli.add.files(path).call({ hidden = true })
+  self:dispatch_refresh({ update_diffs = { "*:" .. path } }, "n_stage")
+end
+
+local function unstage_path(self, item, path)
+  optimistic_unstage(self, item)
+  git.cli.reset.files(path).call({ hidden = true })
+  self:dispatch_refresh({ update_diffs = { "*:" .. path } }, "n_unstage")
+end
+
+
 ---@param self StatusBuffer
 ---@return fun(): nil
 M.v_stage = function(self)
   return a.void(function()
     local selection = self.buffer.ui:get_selection()
 
-    local untracked_files = {}
-    local unstaged_files = {}
+    local files = {}
+    local untracked_items = {}
+    local unstaged_items = {}
     local patches = {}
     local invalidated_diffs = {}
 
@@ -307,22 +454,21 @@ M.v_stage = function(self)
               table.insert(patches, git.index.generate_patch(hunk.hunk, { from = hunk.from, to = hunk.to }))
             end
           else
+            table.insert(files, item.escaped_path)
             if section.name == "unstaged" then
-              table.insert(unstaged_files, item.escaped_path)
+              table.insert(unstaged_items, item)
             else
-              table.insert(untracked_files, item.escaped_path)
+              table.insert(untracked_items, item)
             end
           end
         end
       end
     end
 
-    if #untracked_files > 0 then
-      git.index.add(untracked_files)
-    end
+    optimistic_stage_items(self, unstaged_items, untracked_items)
 
-    if #unstaged_files > 0 then
-      git.status.stage(unstaged_files)
+    if #files > 0 then
+      git.cli.add.files(unpack(files)).call({ hidden = true })
     end
 
     if #patches > 0 then
@@ -331,7 +477,7 @@ M.v_stage = function(self)
       end
     end
 
-    if #untracked_files > 0 or #unstaged_files > 0 or #patches > 0 then
+    if #files > 0 or #patches > 0 then
       self:dispatch_refresh({ update_diffs = invalidated_diffs }, "n_stage")
     end
   end)
@@ -344,6 +490,7 @@ M.v_unstage = function(self)
     local selection = self.buffer.ui:get_selection()
 
     local files = {}
+    local whole_items = {}
     local patches = {}
     local invalidated_diffs = {}
 
@@ -361,14 +508,17 @@ M.v_unstage = function(self)
               )
             end
           else
+            table.insert(whole_items, item)
             table.insert(files, item.escaped_path)
           end
         end
       end
     end
 
+    optimistic_unstage_items(self, whole_items)
+
     if #files > 0 then
-      git.status.unstage(files)
+      git.cli.reset.files(unpack(files)).call({ hidden = true })
     end
 
     if #patches > 0 then
@@ -1232,58 +1382,6 @@ M.v_untrack = function(self)
   end)
 end
 
-local function find_status_item(items, name)
-  for index, item in ipairs(items) do
-    if item.name == name then
-      return index
-    end
-  end
-end
-
-local function by_name(a, b)
-  return a.name < b.name
-end
-
-local stage_modes = { ["?"] = "N", M = "M", D = "D" }
-local unstage_targets = {
-  N = { "untracked", "?" },
-  M = { "unstaged", "M" },
-  D = { "unstaged", "D" },
-}
-
---- 乐观地移动文件：先改内存状态并重绘，再让调用方跑 git；失败由下一次 refresh 校正。
-local function optimistic_move(self, item, source, target, mode)
-  if not item or not mode then
-    return
-  end
-
-  local state = git.repo.state
-  local index = find_status_item(state[source].items, item.name)
-  if index then
-    table.remove(state[source].items, index)
-  end
-
-  if not find_status_item(state[target].items, item.name) then
-    item.mode = mode
-    table.insert(state[target].items, item)
-    table.sort(state[target].items, by_name)
-  end
-
-  if self.buffer then
-    self:redraw()
-    self._preserve_cursor_line = true
-  end
-end
-
-local function optimistic_stage(self, item, source)
-  optimistic_move(self, item, source, "staged", item and stage_modes[item.mode])
-end
-
-local function optimistic_unstage(self, item)
-  local target = item and unstage_targets[item.mode]
-  optimistic_move(self, item, "staged", target and target[1], target and target[2])
-end
-
 ---@param self StatusBuffer
 ---@return fun(): nil
 M.n_stage = function(self)
@@ -1323,9 +1421,7 @@ M.n_stage = function(self)
           return
         end
       elseif selection.item and section.options.section == "untracked" then
-        optimistic_stage(self, selection.item, "untracked")
-        git.cli.add.files(selection.item.name).call({ hidden = true })
-        self:dispatch_refresh({ update_diffs = { "*:" .. selection.item.name } }, "n_stage")
+        stage_path(self, selection.item, "untracked", selection.item.name)
       elseif stagable.hunk then
         local item = self.buffer.ui:get_item_under_cursor()
         assert(item, "Item cannot be nil")
@@ -1334,17 +1430,25 @@ M.n_stage = function(self)
         git.index.apply(patch, { cached = true })
         self:dispatch_refresh({ update_diffs = { "*:" .. item.name } }, "n_stage")
       elseif stagable.filename and section.options.section == "unstaged" then
-        local item = selection.item or self.buffer.ui:get_item_under_cursor()
-        optimistic_stage(self, item, "unstaged")
-        git.cli.add.files(stagable.filename).call({ hidden = true })
-        self:dispatch_refresh({ update_diffs = { "*:" .. stagable.filename } }, "n_stage")
+        stage_path(
+          self,
+          selection.item or self.buffer.ui:get_item_under_cursor(),
+          "unstaged",
+          stagable.filename
+        )
       end
     elseif section then
       if section.options.section == "untracked" then
-        git.status.stage_untracked()
+        local paths = util.map(git.repo.state.untracked.items, function(item)
+          return item.escaped_path
+        end)
+        optimistic_stage_items(self, {}, snapshot_items("untracked"))
+        if #paths > 0 then
+          git.cli.add.files(unpack(paths)).call({ hidden = true })
+        end
         self:dispatch_refresh({ update_diffs = { "untracked:*" } }, "n_stage")
       elseif section.options.section == "unstaged" then
-        if git.status.any_unmerged() then
+        if any_unmerged_in_state() then
           local diff_viewer = config.get_diff_viewer()
           if diff_viewer then
             local integration = diff_viewer == "codediff" and require("neogit.integrations.codediff")
@@ -1366,7 +1470,8 @@ M.n_stage = function(self)
             return
           end
         else
-          git.status.stage_modified()
+          optimistic_stage_items(self, snapshot_items("unstaged"), {}, tracked_stage_modes)
+          git.cli.add.update.call({ hidden = true })
           self:dispatch_refresh({ update_diffs = { "*:*" } }, "n_stage")
         end
       end
@@ -1378,7 +1483,8 @@ end
 ---@return fun(): nil
 M.n_stage_all = function(self)
   return a.void(function()
-    git.status.stage_all()
+    optimistic_stage_all(self)
+    git.cli.add.all.call({ hidden = true })
     self:dispatch_refresh({ update_diffs = { "*:*" } }, "n_stage_all")
   end)
 end
@@ -1387,7 +1493,8 @@ end
 ---@return fun(): nil
 M.n_stage_unstaged = function(self)
   return a.void(function()
-    git.status.stage_modified()
+    optimistic_stage_items(self, snapshot_items("unstaged"), {}, tracked_stage_modes)
+    git.cli.add.update.call({ hidden = true })
     self:dispatch_refresh({ update_diffs = { "*:*" } }, "n_stage_unstaged")
   end)
 end
@@ -1406,9 +1513,7 @@ M.n_unstage = function(self)
 
     if unstagable then
       if selection.item and selection.item.mode == "N" then
-        optimistic_unstage(self, selection.item)
-        git.cli.reset.files(selection.item.name).call({ hidden = true })
-        self:dispatch_refresh({ update_diffs = { "*:" .. selection.item.name } }, "n_unstage")
+        unstage_path(self, selection.item, selection.item.name)
       elseif unstagable.hunk then
         local item = self.buffer.ui:get_item_under_cursor()
         assert(item, "Item cannot be nil")
@@ -1420,13 +1525,15 @@ M.n_unstage = function(self)
         git.index.apply(patch, { cached = true, reverse = true })
         self:dispatch_refresh({ update_diffs = { "*:" .. item.name } }, "n_unstage")
       elseif unstagable.filename then
-        local item = selection.item or self.buffer.ui:get_item_under_cursor()
-        optimistic_unstage(self, item)
-        git.cli.reset.files(unstagable.filename).call({ hidden = true })
-        self:dispatch_refresh({ update_diffs = { "*:" .. unstagable.filename } }, "n_unstage")
+        unstage_path(
+          self,
+          selection.item or self.buffer.ui:get_item_under_cursor(),
+          unstagable.filename
+        )
       end
     elseif section then
-      git.status.unstage_all()
+      optimistic_unstage_all(self)
+      git.cli.reset.call({ hidden = true })
       self:dispatch_refresh({ update_diffs = { "*:*" } }, "n_unstage")
     end
   end)
@@ -1436,7 +1543,8 @@ end
 ---@return fun(): nil
 M.n_unstage_staged = function(self)
   return a.void(function()
-    git.status.unstage_all()
+    optimistic_unstage_all(self)
+    git.cli.reset.call({ hidden = true })
     self:dispatch_refresh({ update_diffs = { "*:*" } }, "n_unstage_all")
   end)
 end
