@@ -336,6 +336,12 @@ end
 ---@param cursor CursorLocation?
 ---@param view table?
 function M:redraw(cursor, view)
+  -- 乐观 stage/unstage 后按行号保持光标，避免 refresh 按旧 item 路径解析到别处。
+  if self._preserve_cursor_line then
+    self._preserve_cursor_line = false
+    cursor, view = nil, nil
+  end
+
   if not self.buffer then
     logger.debug("[STATUS] Buffer no longer exists - bail")
     return
